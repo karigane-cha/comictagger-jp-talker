@@ -104,9 +104,10 @@ jobs:
             throw "Failed to build ComicTagger plugin ZIP"
           }
 
-      - name: Test built plugin with ComicTagger
-        run: python -m pytest tests/test_packaging.py::test_built_zip_in_isolated_host -q
+      - name: Test built distributions with ComicTagger
+        run: python -m pytest tests/test_packaging.py -q
         env:
+          JPBOOKS_REQUIRE_BUILT_ARTIFACTS: '1'
           PYTHONUTF8: '1'
 
       - name: Validate Release asset

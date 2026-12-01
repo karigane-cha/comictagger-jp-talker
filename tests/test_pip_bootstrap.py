@@ -208,7 +208,7 @@ def test_python_security_verifier_rejects_invalid_versions(monkeypatch, package)
 
 @pytest.mark.parametrize(
     ("workflow", "job", "require_certifi"),
-    [("test.yml", "test", True), ("test.yml", "build", False), ("release.yml", "release", True)],
+    [("test.yml", "test", True), ("test.yml", "build", True), ("release.yml", "release", True)],
 )
 def test_workflows_keep_packaging_security_check_after_installation(workflow, job, require_certifi):
     data = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8"))

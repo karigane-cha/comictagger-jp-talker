@@ -63,6 +63,26 @@ def test_real_interpreter_rejected_for_another_series():
     assert "is required" in result.stderr
 
 
+@pytest.mark.parametrize(("workflow", "job"), [("test.yml", "build"), ("release.yml", "release")])
+def test_workflows_gate_publication_on_built_distributions(workflow, job):
+    steps = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8"))["jobs"][job][
+        "steps"
+    ]
+    build = next(i for i, step in enumerate(steps) if "python scripts/build_plugin.py" in step.get("run", ""))
+    publish = next(
+        i
+        for i, step in enumerate(steps)
+        if "upload-artifact" in step.get("uses", "") or "gh release create" in step.get("run", "")
+    )
+    assert any(
+        step.get("run", "").split() == ["python", "-m", "pytest", "tests/test_packaging.py", "-q"]
+        and step.get("env", {}).get("JPBOOKS_REQUIRE_BUILT_ARTIFACTS") == "1"
+        and not step.get("if")
+        and not step.get("continue-on-error")
+        for step in steps[build + 1 : publish]
+    )
+
+
 def test_ci_matrix_and_windows_build_series():
     workflow = yaml.safe_load((ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8"))
     test_job = workflow["jobs"]["test"]
