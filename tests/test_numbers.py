@@ -12,11 +12,16 @@ from comictalker.comictalker import TalkerDataError
 
 from comictagger_jp_talker.mapping import (
     explicit_volume_number,
+    issue_number,
     resolve_record_number,
     to_metadata,
     to_series,
 )
 from comictagger_jp_talker.models import SearchPage
+
+
+def test_issue_comparison_handles_zero_padding_without_integer_size_limit():
+    assert issue_number("第" + "０" * 5000 + "７巻") == "7"
 
 
 @pytest.mark.parametrize(

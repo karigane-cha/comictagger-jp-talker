@@ -60,7 +60,7 @@ def infer_volume(title: str) -> tuple[str, str | None]:
 def issue_number(value: str) -> str:
     """Normalize a search/matching label; unknown text stays raw for comparison only."""
     match = re.fullmatch(r"\s*(?:第)?([0-9０-９]+)(?:巻)?\s*", value)
-    return str(int(match[1].translate(_DIGITS))) if match else value
+    return (match[1].translate(_DIGITS).lstrip("0") or "0") if match else value
 
 
 _EXPLICIT_VOLUME = re.compile(
@@ -491,7 +491,7 @@ def to_metadata(
         web_links=[parse_url(record.url)] if record.url else [],
         credits=map_credits(record),
         tags=set([v for v in record.subjects if v.strip()][:10]) if subject_tags else set(),
-        notes="\n".join(v for v in notes if v),
+        notes=_XML_UNSAFE.sub("", "\n".join(v for v in notes if v)),
         format=None,
     )
 

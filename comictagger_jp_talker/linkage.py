@@ -113,10 +113,7 @@ class LinkedRecordEvidence:
 
 def _url(value: str) -> str | None:
     # Reuse Phase 1's HTTPS/host/path/query policy, including fragment removal.
-    try:
-        identity = ndl_record_url(value)
-    except ValueError:  # Malformed URL, e.g. unmatched IPv6 bracket.
-        return None
+    identity = ndl_record_url(value)
     return identity[1] if identity else None
 
 

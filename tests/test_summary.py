@@ -2,8 +2,10 @@ import copy
 import json
 import logging
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -134,6 +136,35 @@ def test_selected_fetch_enriches_and_caches(source, details, no_abstract, tmp_pa
     source.session.get.return_value._content = json.dumps(details).encode()
     assert source.get(ID).abstracts == ["更新された要約"]
     assert source.session.get.call_count == 4
+
+
+def test_concurrent_final_fetch_shares_one_summary(source, no_abstract, details):
+    source.session.get.return_value = response(no_abstract)
+    source.search(SearchQuery(itemno=ID), refresh=True)
+    fetching, second_started, release = Event(), Event(), Event()
+
+    def get_response(*args, **kwargs):
+        assert kwargs["params"]["f-token"] == ID
+        fetching.set()
+        assert release.wait(10)
+        return response(json.dumps(details).encode())
+
+    def second_fetch():
+        second_started.set()
+        return source.get(ID)
+
+    source.session.get.side_effect = get_response
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(source.get, ID)
+        try:
+            assert fetching.wait(10)
+            second = pool.submit(second_fetch)
+            assert second_started.wait(10)
+        finally:
+            release.set()
+        assert first.result().abstracts == second.result().abstracts == ["紙版の要約・𠮷野"]
+    assert source.get(ID, summary_mode="cache").abstracts == ["紙版の要約・𠮷野"]
+    assert source.session.get.call_count == 2
 
 
 def test_sru_abstract_needs_no_extra_request(source):
@@ -471,3 +502,64 @@ def test_record_abstract_and_notes_are_separate(xml_bytes):
     record = parse_sru(xml_bytes).records[0]
     assert record.abstracts == ["テスト用あらすじ。漢字・ひらがな・カタカナ。"]
     assert record.descriptions == ["内容注記：フィクション"]
+
+
+def test_summary_provider_and_item_can_round_trip_in_xml(record):
+    metadata = to_metadata(replace(record, summary_provider="A\x01社", summary_item_id="Item\uffff1"))
+    notes = ET.Element("Notes")
+    notes.text = metadata.notes
+    assert "A社" in ET.fromstring(ET.tostring(notes)).text
+    assert "Item1" in metadata.notes
+
+
+def test_summary_json_decoder_depth_failure_is_optional(source, no_abstract, monkeypatch):
+    source.session.get.return_value._content = no_abstract
+    source.search(SearchQuery(isbn="488594287X"))
+    monkeypatch.setattr(ndl.json, "loads", Mock(side_effect=RecursionError))
+    assert source.get(ID).abstracts == []
+    assert source.cache.get_search_results(SUMMARY_CACHE, ID) == []
+
+
+@pytest.mark.parametrize("hit", [False, 0.0])
+def test_summary_absence_requires_integer_count(hit):
+    with pytest.raises(TalkerDataError):
+        parse_summary({"hit": hit, "list": []}, ID)
+
+
+def test_other_search_during_cooldown_preserves_failed_summary_refresh(
+    source, refreshing_summary, details, no_abstract
+):
+    source.session.get.side_effect = requests.ReadTimeout()
+    assert source.get(ID) == refreshing_summary.original
+    source.session.get.side_effect = None
+    source.session.get.return_value = response(no_abstract.replace(ID.encode(), b"second-book"))
+    source.search(SearchQuery(title="second"), refresh=True)
+    assert source.get(ID, summary_mode="cache") == refreshing_summary.original
+    refreshing_summary.now[0] = 131.0
+    details["list"][0]["items"] = [item("紙", "更新後")]
+    source.session.get.return_value = response(json.dumps(details).encode())
+    assert source.get(ID).abstracts == ["更新後"]
+    assert source.session.get.call_count == 3
+
+
+def test_unattempted_refresh_survives_another_search(source, refreshing_summary, no_abstract, details):
+    source.session.get.return_value = response(no_abstract.replace(ID.encode(), b"second-book"))
+    source.search(SearchQuery(title="second"), refresh=True)
+    assert source.get(ID, summary_mode="cache") == refreshing_summary.original
+    details["list"][0]["items"] = [item("紙", "更新後")]
+    source.session.get.return_value = response(json.dumps(details).encode())
+    assert source.get(ID).abstracts == ["更新後"]
+    assert source.session.get.call_count == 2
+
+
+def test_case_distinct_books_have_independent_summary_caches(source, no_abstract, details):
+    ids = (ID, ID.lower())
+    for record_id in ids:
+        source.session.get.return_value = response(no_abstract.replace(ID.encode(), record_id.encode()))
+        source.search(SearchQuery(itemno=record_id))
+        details["list"][0].update(id=record_id, items=[item("紙", record_id)])
+        source.session.get.return_value = response(json.dumps(details).encode())
+        assert source.get(record_id).abstracts == [record_id]
+    for record_id in ids:
+        assert source.get(record_id, summary_mode="cache").abstracts == [record_id]
+    assert source.session.get.call_count == 4

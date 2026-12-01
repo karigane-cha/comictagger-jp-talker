@@ -19,6 +19,7 @@ from comictalker.comiccacher import ComicCacher
 from comictalker.comiccacher import Series as CachedSeries
 from comictalker.comictalker import RLCallBack, TalkerDataError, TalkerNetworkError
 from comictalker.vendor.pyrate_limiter import Limiter, RequestRate
+from urllib3.exceptions import ReadTimeoutError
 
 from comictagger_jp_talker import __version__
 from comictagger_jp_talker import http_diagnostics as diagnostics
@@ -57,7 +58,7 @@ logger = logging.getLogger(__name__)
 def _parse_summary_response(content: bytes, record_id: str) -> Summary | None:
     try:
         data = json.loads(content)
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise TalkerDataError("NDL Search", 2, "Invalid JSON: 要約の応答を解析できません。") from exc
     return parse_summary(data, record_id)
 
@@ -130,8 +131,11 @@ def _values(node: ET.Element, path: str) -> list[str]:
 
 def ndl_record_url(value: str) -> tuple[str, str] | None:
     """Use only the returned NDL books URL; never manufacture an ID from an ISBN."""
-    url, _ = urldefrag(value)
-    parts = urlsplit(url)
+    try:
+        url, _ = urldefrag(value)
+        parts = urlsplit(url)
+    except ValueError:
+        return None
     if parts.scheme != "https" or parts.netloc != "ndlsearch.ndl.go.jp" or parts.query:
         return None
     match = re.fullmatch(r"/books/([A-Za-z0-9_-]+)", parts.path)
@@ -233,10 +237,17 @@ def parse_record(rdf: ET.Element) -> BookRecord:
     return record
 
 
+def _cached_record(data: bytes, record_id: str) -> BookRecord:
+    record = parse_record(ET.fromstring(data))
+    if record.id != record_id:
+        raise TalkerDataError("NDL Search", 2, "キャッシュの書誌 ID が一致しません。")
+    return record
+
+
 def parse_sru(content: bytes) -> SearchPage:
     try:
         root = ET.fromstring(content)
-    except (ET.ParseError, ValueError) as exc:
+    except (ET.ParseError, ValueError, LookupError) as exc:
         raise TalkerDataError("NDL Search", 2, f"Invalid XML: {exc}") from exc
     if root.tag != "{" + NS["sru"] + "}searchRetrieveResponse":
         raise TalkerDataError("NDL Search", 1, "Unsupported metadata: SRU 応答ではありません。")
@@ -268,12 +279,15 @@ def parse_sru(content: bytes) -> SearchPage:
             raise ValueError("negative count")
     except ValueError as exc:
         raise TalkerDataError("NDL Search", 2, "Malformed response: numberOfRecords が不正です。") from exc
+    nodes = root.findall("sru:records/sru:record", NS)
+    if len(nodes) > total:
+        raise TalkerDataError("NDL Search", 2, "Malformed response: 書誌数が総件数を超えています。")
     if total == 0:
         return SearchPage([], 0)
     records: list[BookRecord] = []
     warnings: list[str] = []
     errors: list[TalkerDataError] = []
-    for node in root.findall("sru:records/sru:record", NS):
+    for node in nodes:
         try:
             data = node.find("sru:recordData", NS)
             if data is None:
@@ -328,7 +342,7 @@ def rank_records(records: list[BookRecord], isbn: str = "") -> list[BookRecord]:
 class NDLSource:
     def __init__(self, cache_folder: Path, *, maximum_records: int = 20) -> None:
         self.maximum_records = maximum_records
-        self._refresh_summaries: set[str] = set()
+        self._refresh_summaries: dict[str, None] = {}
         self._summary_failures: dict[str, float] = {}  # Bounded, in-memory only; no failure cache on disk.
         self.cache_folder = cache_folder / "jpbooks-ndl-v1"
         self.cache_folder.mkdir(parents=True, exist_ok=True)
@@ -410,6 +424,9 @@ class NDLSource:
         except requests.Timeout as exc:
             raise diagnostics.annotate(TalkerNetworkError("NDL Search", 4), failure) from exc
         except requests.ConnectionError as exc:
+            # requests wraps read timeouts while consuming the response body.
+            if exc.args and isinstance(exc.args[0], ReadTimeoutError):
+                raise diagnostics.annotate(TalkerNetworkError("NDL Search", 4), failure) from exc
             raise diagnostics.annotate(
                 TalkerNetworkError("NDL Search", 1, "Connection error: NDL Search に接続できません。"),
                 failure,
@@ -434,7 +451,15 @@ class NDLSource:
             return record
         # ComicCacher filters expired entries. Read without rewriting their TTL,
         # even when an explicit refresh makes a new HTTP response necessary.
-        cached = self.cache.get_search_results(SUMMARY_CACHE, record.id)
+        cache_key = record.id
+        cached = self.cache.get_search_results(SUMMARY_CACHE, cache_key)
+        if not cached or cached[0].data.id != record.id:
+            # ComicCacher folds search terms to lowercase. Keep existing exact-ID
+            # entries and their expiry, and give colliding IDs their own search term.
+            exact_key = ":" + record.id.encode("ascii").hex()
+            exact = self.cache.get_search_results(SUMMARY_CACHE, exact_key)
+            if cached or exact:
+                cache_key, cached = exact_key, exact
         refresh = record.id in self._refresh_summaries
         cache_state = "REFRESH" if refresh else "HIT" if cached else "MISS"
         summary = None
@@ -493,9 +518,9 @@ class NDLSource:
             else:
                 # Cache valid 'no summary' responses too, replacing any old text.
                 self.cache.add_search_results(
-                    SUMMARY_CACHE, record.id, [CachedSeries(record.id, content)], True
+                    SUMMARY_CACHE, cache_key, [CachedSeries(record.id, content)], True
                 )
-                self._refresh_summaries.discard(record.id)
+                self._refresh_summaries.pop(record.id, None)
                 self._summary_failures.pop(record.id, None)
         if summary:
             record.abstracts = summary.texts
@@ -516,9 +541,13 @@ class NDLSource:
                 delay = max(delay, seconds)
             except (ValueError, TypeError, OverflowError):
                 pass  # Invalid external header; keep the local suppression period.
-        # Prune expired entries before enforcing the memory bound.
+        # A failed refresh remains pending after its retry deadline.
         now = time.monotonic()
-        self._summary_failures = {key: until for key, until in self._summary_failures.items() if until > now}
+        self._summary_failures = {
+            key: until
+            for key, until in self._summary_failures.items()
+            if until > now or key in self._refresh_summaries
+        }
         if len(self._summary_failures) >= MAX_SUMMARY_FAILURES:
             self._summary_failures.pop(next(iter(self._summary_failures)))
         self._summary_failures[record_id] = now + delay
@@ -551,10 +580,7 @@ class NDLSource:
                 self.cache.add_search_results(
                     SEARCH_CACHE, cache_key, [CachedSeries(cache_key, content)], True
                 )
-                for record in page.records:
-                    self.cache.add_series_info(
-                        RECORD_CACHE, CachedSeries(record.id, record.raw_xml.encode("utf-8")), True
-                    )
+            raw_records = page.records
             if query.isbn or query.itemno:
                 page.records = rank_records(page.records, query.isbn)
             else:
@@ -563,9 +589,47 @@ class NDLSource:
                 for record in page.records:
                     unique.setdefault(record.id, record)
                 page.records = list(unique.values())
+            if not cached:
+                for record in page.records:
+                    self.cache.add_series_info(
+                        RECORD_CACHE, CachedSeries(record.id, record.raw_xml.encode("utf-8")), True
+                    )
+            else:
+                variants: dict[str, list[BookRecord]] = {}
+                for row in raw_records:
+                    variants.setdefault(row.id, []).append(row)
+                page.records = [self._warm_candidate(row, variants[row.id]) for row in page.records]
+                if query.isbn or query.itemno:
+                    page.records = rank_records(page.records, query.isbn)
             if refresh:
-                self._refresh_summaries = {record.id for record in page.records}
+                for record in page.records:
+                    self._refresh_summaries.pop(record.id, None)
+                    self._refresh_summaries[record.id] = None
+                # Preserve active failures and bound the number of unselected books.
+                excess = len(self._refresh_summaries) - (MAX_SUMMARY_FAILURES + self.maximum_records)
+                if excess > 0:
+                    oldest = [key for key in self._refresh_summaries if key not in self._summary_failures]
+                    for key in oldest[:excess]:
+                        del self._refresh_summaries[key]
             return page
+
+    def _warm_candidate(self, winner: BookRecord, variants: list[BookRecord]) -> BookRecord:
+        # Reading the search page already expired stale records under the same lock.
+        saved = self.cache.get_series_info(winner.id, RECORD_CACHE, expire_stale=False)
+        data = winner.raw_xml.encode("utf-8")
+        if saved:
+            if saved.data.data == data:
+                return winner
+            if not any(
+                saved.data.data == row.raw_xml.encode("utf-8") for row in variants if row is not winner
+            ):
+                try:
+                    return _cached_record(saved.data.data, winner.id)
+                except (ET.ParseError, ValueError, LookupError, TalkerDataError):
+                    pass
+        # Missing/invalid entry, or an older cache containing a discarded variant.
+        self.cache.add_series_info(RECORD_CACHE, CachedSeries(winner.id, data), True)
+        return winner
 
     @diagnostics.observed("get")
     def get(
@@ -581,8 +645,8 @@ class NDLSource:
             cache_state = "HIT" if cached else "MISS"
             if cached:
                 try:
-                    record = parse_record(ET.fromstring(cached.data.data))
-                except (ET.ParseError, TalkerDataError):
+                    record = _cached_record(cached.data.data, record_id)
+                except (ET.ParseError, TalkerDataError, ValueError, LookupError):
                     logger.warning("Invalid cached NDL record; refreshing %s", record_id)
                     cache_state = "INVALID"
                 else:
