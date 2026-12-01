@@ -419,7 +419,7 @@ class MADBSource:
                 try:
                     if term.kind != "uri":
                         raise ValueError
-                    target_uri = resource_uri(term.value, kind)
+                    target_uri = resource_uri(term.value, kind, absolute=True)
                 except ValueError:
                     # Retain raw evidence, including bnodes; never interpolate it in a query.
                     warnings.append(f"Unresolved {kind} reference on {record.uri}")
@@ -475,7 +475,9 @@ class MADBSource:
                     continue
                 try:
                     target_uri = (
-                        resource_uri(statement.object.value, kind) if statement.object.kind == "uri" else None
+                        resource_uri(statement.object.value, kind, absolute=True)
+                        if statement.object.kind == "uri"
+                        else None
                     )
                 except ValueError:
                     target_uri = None

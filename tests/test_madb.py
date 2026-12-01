@@ -91,6 +91,41 @@ def test_979_has_no_isbn10():
     assert isbn_candidates("9791090636071") == ("9791090636071",)
 
 
+def test_discovery_requires_absolute_book_uri(source):
+    data = fixture("single").replace((ID_NS + "M1").encode(), b"M1")
+    source.session.post.side_effect = [response(data), response(fixture("single"))]
+    with pytest.raises(MADBError, match="URI"):
+        source.search_by_isbn("4592880714")
+    assert source.search_by_isbn("4592880714").records[0].uri == ID_NS + "M1"
+    assert source.session.post.call_count == 2
+
+
+def test_relative_series_reference_does_not_fetch_invented_uri(source):
+    data = serve_bundle(source)
+    data[ID_NS + "M1"] = data[ID_NS + "M1"].replace((ID_NS + "C1").encode(), b"C1")
+    bundle = source.get_for_series_linkage("M1")
+    assert bundle.series == ()
+    assert bundle.completeness == "partial"
+    assert source.session.post.call_count == 1
+
+
+def test_mixed_series_references_fetch_only_the_observed_absolute_uri(source):
+    data = serve_bundle(source)
+
+    def add_references(rows):
+        reference = next(row for row in rows if row["o"]["value"] == ID_NS + "C1")
+        rows.extend(
+            {**reference, "o": {"type": kind, "value": value}}
+            for kind, value in [("uri", "C9"), ("literal", ""), ("bnode", "b1"), ("uri", ID_NS + "C1")]
+        )
+
+    data[ID_NS + "M1"] = altered("book", add_references)
+    result = source.get_for_series_linkage("M1")
+    assert [series.uri for series in result.series] == [ID_NS + "C1"]
+    assert result.completeness == "partial"
+    assert source.session.post.call_count == 2
+
+
 @pytest.mark.parametrize(
     "value",
     [

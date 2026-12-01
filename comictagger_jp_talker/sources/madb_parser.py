@@ -92,7 +92,7 @@ def parse_search(content: bytes, isbn: str, limit: int) -> MADBSearchPage:
         try:
             if book.kind != "uri":
                 raise ValueError
-            uri = resource_uri(book.value, "book")
+            uri = resource_uri(book.value, "book", absolute=True)
         except ValueError as exc:
             raise MADBError("schema", "Invalid candidate Book URI") from exc
         if (
