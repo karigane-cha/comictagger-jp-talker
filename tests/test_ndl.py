@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 import requests
 from comictalker.comictalker import RLCallBack, TalkerDataError, TalkerNetworkError
+from urllib3.exceptions import ReadTimeoutError
 
 from comictagger_jp_talker.models import SearchQuery
 from comictagger_jp_talker.sources import ndl
@@ -458,3 +459,121 @@ def test_get_selects_matching_ranked_duplicate(source, ordered_search_xml):
 def test_get_unknown_id_does_not_choose_first(source):
     with pytest.raises(TalkerDataError, match="見つかりません"):
         source.get("different-id")
+
+
+@pytest.mark.parametrize("kind", ["title", "isbn"])
+def test_selected_duplicate_matches_record_cache(source, ordered_search_xml, kind):
+    root = ET.fromstring(ordered_search_xml)
+    records = root.find("sru:records", ndl.NS)
+    if kind == "isbn":
+        records[:] = list(reversed(records))
+    source.session.get.return_value._content = ET.tostring(root)
+    query = SearchQuery(title="漫画") if kind == "title" else SearchQuery(isbn="488594287X")
+    for _ in range(2):
+        page = source.search(query)
+        selected = next(record for record in page.records if record.id == "other-z")
+        assert source.get(selected.id, summary_mode="none") == selected
+    assert source.session.get.call_count == 1
+
+
+def test_cached_record_identity_must_match_requested_id(source, record):
+    other = record.raw_xml.replace(record.id, "different-id").encode()
+    source.cache.add_series_info(RECORD_CACHE, ndl.CachedSeries(record.id, other), True)
+    assert source.get(record.id, summary_mode="none") == record
+    assert source.session.get.call_count == 1
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_exact_isbn_selection_survives_competing_edition_through_talker(talker, ordered_search_xml, reverse):
+    root = ET.fromstring(ordered_search_xml)
+    rows = root.find("sru:records", ndl.NS)
+    related = rows[4].find(".//dcndl:BibResource", ndl.NS)
+    related.find("dcterms:identifier", ndl.NS).text = "9784101010137"
+    related.find("dcterms:title", ndl.NS).text = "漫画 完全版"
+    for row in rows:
+        bib = row.find(".//dcndl:BibResource", ndl.NS)
+        ET.SubElement(bib, f"{{{ndl.NS['dcterms']}}}abstract").text = "あらすじ"
+    if reverse:
+        rows[:] = list(reversed(rows))
+    talker.source.session.get.return_value._content = ET.tostring(root)
+    for _ in range(2):
+        page = talker.source.search(SearchQuery(isbn="488594287X"))
+        chosen = next(row for row in page.records if row.id == "other-z")
+        assert chosen.isbns == ["9784885942877"]
+        series = talker.fetch_series(chosen.id)
+        (issue,) = talker.fetch_issues_in_series(series.id)
+        final = talker.fetch_comic_data(issue_id=issue.issue_id)
+        assert series.id == issue.issue_id == final.issue_id == chosen.id
+        assert final.series == issue.series == series.name == "漫画"
+    assert talker.source.session.get.call_count == 1
+
+
+def test_invalid_bibliographic_url_does_not_discard_valid_sibling(xml_bytes):
+    root = ET.fromstring(xml_bytes)
+    records = root.find("sru:records", ndl.NS)
+    extra = ET.fromstring(ET.tostring(records[0]))
+    extra.find(".//dcndl:BibResource", ndl.NS).set(ndl.RDF_ABOUT, "https://[broken")
+    records.append(extra)
+    root.find("sru:numberOfRecords", ndl.NS).text = "2"
+    page = parse_sru(ET.tostring(root))
+    assert len(page.records) == len(page.warnings) == 1
+
+
+def test_record_count_contradiction_is_not_negative_cached(source, xml_bytes):
+    query = SearchQuery(title="漫画")
+    source.session.get.return_value._content = xml_bytes.replace(b"<numberOfRecords>1", b"<numberOfRecords>0")
+    with pytest.raises(TalkerDataError):
+        source.search(query)
+    source.session.get.return_value._content = xml_bytes
+    assert len(source.search(query).records) == 1
+    assert source.session.get.call_count == 2
+
+
+def test_unknown_xml_encoding_uses_talker_error(xml_bytes):
+    with pytest.raises(TalkerDataError, match="Invalid XML"):
+        parse_sru(xml_bytes.replace(b'encoding="UTF-8"', b'encoding="unknown-encoding"'))
+
+
+def test_response_body_timeout_preserves_talker_timeout_code(source):
+    failure = requests.ConnectionError(ReadTimeoutError(None, None, "read timed out"))
+    source.session.get.side_effect = failure
+    with pytest.raises(TalkerNetworkError) as caught:
+        source.search(SearchQuery(title="漫画"))
+    assert caught.value.sub_code == 4
+    assert caught.value.__cause__ is failure
+    assert source.session.get.call_count == 1
+
+
+def test_warm_duplicate_repairs_legacy_record_without_overwriting_newer_revision(source, ordered_search_xml):
+    query = SearchQuery(title="漫画")
+    source.session.get.return_value._content = ordered_search_xml
+    expected = source.search(query).records[0]
+    losing = parse_sru(ordered_search_xml).records[4]
+    for current, wanted in (
+        (losing.raw_xml, expected.raw_xml),
+        (expected.raw_xml.replace("漫画", "改訂"), expected.raw_xml.replace("漫画", "改訂")),
+    ):
+        source.cache.add_series_info(RECORD_CACHE, ndl.CachedSeries(expected.id, current.encode()), True)
+        source.search(query)
+        assert source.get(expected.id, summary_mode="none").raw_xml == wanted
+    assert source.session.get.call_count == 1
+
+
+@pytest.mark.parametrize("duplicates", [False, True])
+def test_warm_page_displays_independent_revision_returned_by_fetch(source, ordered_search_xml, duplicates):
+    root = ET.fromstring(ordered_search_xml)
+    rows = root.find("sru:records", ndl.NS)
+    if not duplicates:
+        rows.remove(rows[4])
+    query = SearchQuery(title="漫画")
+    source.session.get.return_value._content = ET.tostring(root)
+    original = source.search(query).records
+    # An independent search retrieves a later revision of the same NDL ID.
+    rows[:] = [rows[0]]
+    rows[0].find(".//dcterms:title", ndl.NS).text = "漫画・改訂"
+    source.session.get.return_value._content = ET.tostring(root)
+    updated = source.search(SearchQuery(itemno=original[0].id)).records[0]
+    warm = source.search(query).records
+    assert [r.id for r in warm] == [r.id for r in original]
+    assert warm[0] == source.get(updated.id, summary_mode="none") == updated
+    assert source.session.get.call_count == 2

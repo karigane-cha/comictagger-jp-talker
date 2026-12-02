@@ -4,6 +4,7 @@ import json
 import os
 import posixpath
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,61 @@ import pytest
 from comictalker import get_talkers
 
 from comictagger_jp_talker import __version__
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "entry_group",
+        "purelib",
+        "version",
+        "entry_name",
+        "entry_value",
+        "missing",
+        "duplicate",
+        "conflict",
+        "duplicate_member",
+        "malformed_version",
+        "filename_version",
+        "duplicate_name",
+    ],
+)
+def test_zip_builder_rejects_mismatched_wheel_metadata(tmp_path, invalid):
+    package_version = "0.bad" if invalid == "malformed_version" else "0.4.0"
+    file_version = "0.3.0" if invalid == "filename_version" else package_version
+    wheel = tmp_path / f"comictagger_jp_talker-{file_version}-py3-none-any.whl"
+    prefix = f"comictagger_jp_talker-{package_version}.dist-info/"
+    group = "console_scripts" if invalid == "entry_group" else "comictagger.talker"
+    version = "0.3.0" if invalid == "version" else package_version
+    purelib = "false\nComment: Root-Is-Purelib: true" if invalid == "purelib" else "true"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr(prefix + "WHEEL", f"Wheel-Version: 1.0\nRoot-Is-Purelib: {purelib}\n")
+        name_header = "Name: comictagger-jp-talker\n"
+        archive.writestr(
+            prefix + "METADATA",
+            name_header * (2 if invalid == "duplicate_name" else 1) + f"Version: {version}\n",
+        )
+        name = "jpbooks_other" if invalid == "entry_name" else "jpbooks"
+        target = (
+            "different:Talker"
+            if invalid == "entry_value"
+            else "comictagger_jp_talker.talker:JapaneseBooksTalker"
+        )
+        entry = f"{name} = {target}\n"
+        if invalid in ("duplicate", "conflict"):
+            entry += "jpbooks = different:Talker\n" if invalid == "conflict" else entry
+        if invalid == "duplicate_member":
+            archive.writestr(prefix + "entry_points.txt", "[console_scripts]\n" + entry)
+            with pytest.warns(UserWarning, match="Duplicate name"):
+                archive.writestr(prefix + "entry_points.txt", f"[{group}]\n" + entry)
+        elif invalid != "missing":
+            archive.writestr(prefix + "entry_points.txt", f"[{group}]\n" + entry)
+    build_plugin = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/build_plugin.py"))[
+        "build_plugin"
+    ]
+    with pytest.raises(ValueError):
+        build_plugin(wheel)
+    assert not list(tmp_path.glob("*.zip"))
 
 
 def _markdown_anchors(body):
@@ -83,11 +139,52 @@ def test_installed_entry_point(tmp_path):
     assert talkers["jpbooks"].name == "Japanese Books"
 
 
+def test_post_build_checks_fail_when_distributions_are_missing(tmp_path):
+    # Run the actual checks against an empty project root, even on a machine with dist/.
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    shutil.copyfile(__file__, tests / "test_packaging.py")
+    nodes = [
+        "test_sdist_contains_imprint_fixture_and_its_source",
+        "test_built_wheel_report_api_and_entry_points",
+        "test_built_zip_in_isolated_host",
+    ]
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "--basetemp",
+            str(tmp_path / "child-tmp"),
+            *(f"tests/test_packaging.py::{node}" for node in nodes),
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "JPBOOKS_REQUIRE_BUILT_ARTIFACTS": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == pytest.ExitCode.TESTS_FAILED, result.stdout + result.stderr
+    for name in (
+        f"comictagger_jp_talker-{__version__}.tar.gz",
+        f"comictagger_jp_talker-{__version__}-py3-none-any.whl",
+        f"jpbooks_talker-plugin-{__version__}.zip",
+    ):
+        assert f"Missing required distribution: {name}" in result.stdout
+
+
+def _built_artifact(root: Path, name: str) -> Path:
+    path = root / "dist" / name
+    if not path.is_file():
+        if os.environ.get("JPBOOKS_REQUIRE_BUILT_ARTIFACTS") == "1":
+            pytest.fail(f"Missing required distribution: {name}")
+        pytest.skip(f"Build {name} first")
+    return path
+
+
 def test_sdist_contains_imprint_fixture_and_its_source():
     root = Path(__file__).resolve().parents[1]
-    artifact = root / "dist" / f"comictagger_jp_talker-{__version__}.tar.gz"
-    if not artifact.is_file():
-        pytest.skip("Build the source distribution first")
+    artifact = _built_artifact(root, f"comictagger_jp_talker-{__version__}.tar.gz")
     prefix = f"comictagger_jp_talker-{__version__}/"
     with tarfile.open(artifact) as archive:
         production = tuple((root / "comictagger_jp_talker").rglob("*.py"))
@@ -98,6 +195,10 @@ def test_sdist_contains_imprint_fixture_and_its_source():
         }
         for path in (
             *(p.relative_to(root).as_posix() for p in production),
+            "pyproject.toml",
+            "scripts/build_plugin.py",
+            ".github/workflows/test.yml",
+            ".github/workflows/release.yml",
             "comictagger_jp_talker/imprint_candidates.py",
             "comictagger_jp_talker/acquisition.py",
             "comictagger_jp_talker/sources/madb_acquisition.py",
@@ -186,9 +287,7 @@ def test_sdist_excludes_local_reports_even_if_present(tmp_path):
 
 def test_built_wheel_report_api_and_entry_points(tmp_path):
     root = Path(__file__).resolve().parents[1]
-    artifact = root / "dist" / f"comictagger_jp_talker-{__version__}-py3-none-any.whl"
-    if not artifact.is_file():
-        pytest.skip("Build the wheel first")
+    artifact = _built_artifact(root, f"comictagger_jp_talker-{__version__}-py3-none-any.whl")
     with zipfile.ZipFile(artifact) as archive:
         metadata = BytesParser().parsebytes(
             archive.read(next(n for n in archive.namelist() if n.endswith(".dist-info/METADATA")))
@@ -242,9 +341,7 @@ with patch.object(requests.Session, "__init__", side_effect=AssertionError("No s
 )
 def test_built_wheel_diagnostics_module_in_isolated_process(tmp_path, mode):
     root = Path(__file__).resolve().parents[1]
-    artifact = root / "dist" / f"comictagger_jp_talker-{__version__}-py3-none-any.whl"
-    if not artifact.is_file():
-        pytest.skip("Build the wheel first")
+    artifact = _built_artifact(root, f"comictagger_jp_talker-{__version__}-py3-none-any.whl")
     code = r"""
 import contextlib
 import io
@@ -383,9 +480,10 @@ with patch.object(requests.Session, "request", side_effect=AssertionError("No re
 
 def test_built_zip_in_isolated_host(tmp_path):
     root = Path(__file__).resolve().parents[1]
-    artifact = root / "dist" / f"jpbooks_talker-plugin-{__version__}.zip"
-    if not artifact.is_file():
-        pytest.skip("Build the wheel and local plugin ZIP first")
+    artifact = _built_artifact(root, f"jpbooks_talker-plugin-{__version__}.zip")
+    if os.environ.get("JPBOOKS_REQUIRE_BUILT_ARTIFACTS") == "1":
+        wheel = _built_artifact(root, f"comictagger_jp_talker-{__version__}-py3-none-any.whl")
+        assert artifact.read_bytes() == wheel.read_bytes()
     # Verify all production Python, not just the new imports or a stale ZIP name.
     with zipfile.ZipFile(artifact) as archive:
         paths = tuple((root / "comictagger_jp_talker").rglob("*.py"))

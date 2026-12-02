@@ -37,7 +37,7 @@ def parse_summary(data: object, record_id: str) -> Summary | None:
     if not isinstance(data, dict) or not isinstance(data.get("list"), list):
         raise TalkerDataError("NDL Search", 2, "Malformed summary response: list がありません。")
     records = data["list"]
-    if not records and data.get("hit") == 0:
+    if not records and type(data.get("hit")) is int and data["hit"] == 0:
         return None
     if len(records) != 1 or not isinstance(records[0], dict) or records[0].get("id") != record_id:
         raise TalkerDataError("NDL Search", 2, "要約の書誌 ID が選択した書誌と一致しません。")

@@ -1,4 +1,5 @@
 import inspect
+import sqlite3
 from dataclasses import replace
 from unittest.mock import Mock
 
@@ -170,6 +171,22 @@ def test_literal_and_validation(talker):
             talker.search_for_series(term)
 
 
+@pytest.mark.parametrize("field", ["jpbooks_creator", "jpbooks_publisher"])
+def test_malformed_text_filter_rejected_before_settings_mutation(talker, field):
+    with pytest.raises(ValueError):
+        talker.parse_settings({"jpbooks_volume_output": "both", field: ["name"]})
+    assert talker.volume_output == "issue"
+
+
+def test_issue_only_search_returns_empty_page_after_no_match(talker):
+    talker.source.session.get.return_value._content = (
+        b'<searchRetrieveResponse xmlns="http://www.loc.gov/zing/srw/">'
+        b"<numberOfRecords>0</numberOfRecords></searchRetrieveResponse>"
+    )
+    assert talker.search_metadata(GenericMetadata(issue="74")).records == []
+    assert talker.source.session.get.call_count == 1
+
+
 def test_settings(talker):
     manager = settngs.Manager()
     register_talker_settings(manager, {talker.id: talker})
@@ -202,3 +219,10 @@ def test_status_uncached(talker, monkeypatch, xml_bytes):
     assert talker.check_status({})[1]
     assert get.call_count == 2
     assert talker.mediatype == original
+
+
+@pytest.mark.parametrize("failure", [PermissionError("read only"), sqlite3.OperationalError("locked")])
+def test_status_reports_local_cache_failure(talker, monkeypatch, failure):
+    monkeypatch.setattr("comictagger_jp_talker.talker.NDLSource", Mock(side_effect=failure))
+    message, ok = talker.check_status({})
+    assert not ok and str(failure) in message

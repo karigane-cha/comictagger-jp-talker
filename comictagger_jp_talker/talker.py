@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import re
+import sqlite3
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -143,6 +144,9 @@ class JapaneseBooksTalker(ComicTalker):
         if settings.get("jpbooks_date_source", "auto") not in ("auto", "bibliographic", "digital"):
             raise ValueError("日付の取得元は auto・bibliographic・digital のいずれかにしてください。")
         maximum = settings.get("jpbooks_maximum_records", 20)
+        for key in ("jpbooks_creator", "jpbooks_publisher"):
+            if settings.get(key) is not None and not isinstance(settings[key], str):
+                raise ValueError(f"{key} には文字列を指定してください。")
         if not isinstance(maximum, int) or isinstance(maximum, bool) or not 1 <= maximum <= 100:
             raise ValueError("候補数は 1〜100 にしてください。")
         if not isinstance(settings.get("jpbooks_subject_tags", False), bool):
@@ -175,7 +179,7 @@ class JapaneseBooksTalker(ComicTalker):
             finally:
                 source.session.close()
                 source.cache.close()
-        except (ValueError, TalkerError) as exc:
+        except (ValueError, TalkerError, OSError, sqlite3.Error) as exc:
             diagnostics.mark_error(exc)
             return report_error(exc, self.cache_folder, "check_status"), False
         return "NDL Search SRU に接続できました（API キー不要）。", True
@@ -210,9 +214,10 @@ class JapaneseBooksTalker(ComicTalker):
         attempts = [query]
         if query.issue:
             attempts.append(replace(query, creator=""))
-        if query.creator:
-            attempts.append(replace(query, issue=""))
-        attempts.append(replace(query, issue="", creator=""))
+        if query.title:
+            if query.creator:
+                attempts.append(replace(query, issue=""))
+            attempts.append(replace(query, issue="", creator=""))
         for index, attempt in enumerate(dict.fromkeys(attempts)):
             stage = (
                 "initial"

@@ -9,24 +9,40 @@ from __future__ import annotations
 import argparse
 import shutil
 import zipfile
+from email.parser import BytesParser
+from importlib.metadata import PathDistribution
 from pathlib import Path
+
+from packaging.utils import parse_wheel_filename
+from packaging.version import Version
 
 
 def build_plugin(wheel: Path) -> Path:
+    name, filename_version, _, _ = parse_wheel_filename(wheel.name)
     with zipfile.ZipFile(wheel) as archive:
-        wheel_metadata = next(n for n in archive.namelist() if n.endswith(".dist-info/WHEEL"))
-        if "Root-Is-Purelib: true" not in archive.read(wheel_metadata).decode():
+        members = archive.namelist()
+        if len(members) != len(set(members)):
+            raise ValueError("Duplicate wheel archive member")
+        roots = [p for p in zipfile.Path(archive).iterdir() if p.is_dir() and p.name.endswith(".dist-info")]
+        if len(roots) != 1:
+            raise ValueError("Expected exactly one distribution at the wheel root")
+        (root,) = roots
+        headers = BytesParser().parsebytes((root / "WHEEL").read_bytes())
+        if headers.get_all("Root-Is-Purelib") != ["true"]:
             raise ValueError("Local ZIP must contain a pure-Python wheel")
-        metadata_file = next(n for n in archive.namelist() if n.endswith(".dist-info/METADATA"))
-        metadata = archive.read(metadata_file).decode()
-        version = next(
-            line.removeprefix("Version: ") for line in metadata.splitlines() if line.startswith("Version: ")
-        )
-        entry_file = next(n for n in archive.namelist() if n.endswith(".dist-info/entry_points.txt"))
+        distribution = PathDistribution(root)
+        metadata = distribution.metadata
+        version = metadata.get("Version", "")
         if (
-            "jpbooks = comictagger_jp_talker.talker:JapaneseBooksTalker"
-            not in archive.read(entry_file).decode()
+            metadata.get_all("Name") != ["comictagger-jp-talker"]
+            or metadata.get_all("Version") != [version]
+            or name != "comictagger-jp-talker"
+            or Version(version) != filename_version
+            or root.name != f"comictagger_jp_talker-{version}.dist-info"
         ):
+            raise ValueError("Distribution metadata does not match the plugin package and version")
+        entries = distribution.entry_points.select(group="comictagger.talker", name="jpbooks")
+        if [entry.value for entry in entries] != ["comictagger_jp_talker.talker:JapaneseBooksTalker"]:
             raise ValueError("Missing jpbooks entry point")
     target = wheel.parent / f"jpbooks_talker-plugin-{version}.zip"
     shutil.copyfile(wheel, target)

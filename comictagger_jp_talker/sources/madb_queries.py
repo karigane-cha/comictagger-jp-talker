@@ -48,14 +48,14 @@ def isbn_candidates(value: str) -> tuple[str, ...]:
     return tuple(sorted({v for v in (normalized, isbn10(normalized), isbn13(normalized)) if v}))
 
 
-def resource_uri(value: str, kind: ResourceKind) -> str:
+def resource_uri(value: str, kind: ResourceKind, *, absolute: bool = False) -> str:
     prefix, namespace = {
         "book": ("M", ID_NS),
         "series": ("C", ID_NS),
         "agent": ("C", ID_NS),
         "holding": ("S", REF_NS),
     }[kind]
-    if not isinstance(value, str):
+    if not isinstance(value, str) or (absolute and not value.startswith(namespace)):
         raise ValueError("Invalid MADB resource ID")
     identifier = value.removeprefix(namespace)
     if not re.fullmatch(prefix + r"[0-9]+", identifier):
