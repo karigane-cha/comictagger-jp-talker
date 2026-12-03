@@ -8,14 +8,50 @@ from unittest.mock import Mock
 
 import pytest
 import requests
+from network_guard import NetworkGuard, require_serial
 
 from comictagger_jp_talker.sources import ndl
 from comictagger_jp_talker.talker import JapaneseBooksTalker
 
+_LIVE_GUARD = pytest.StashKey[NetworkGuard]()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_finish(session):
+    if os.getenv("JPBOOKS_RUN_NETWORK_TESTS") != "1":
+        return
+    try:
+        require_serial(session.config, session.items)
+    except pytest.UsageError as exc:
+        if not hasattr(session.config, "workerinput"):
+            raise
+        # Relay the refusal as a collection error before xdist publishes its item list.
+        session.items.clear()
+        session.config.hook.pytest_collectreport(
+            report=pytest.CollectReport("live network tests", "failed", str(exc), [])
+        )
+
+
+def pytest_terminal_summary(terminalreporter, config):
+    if guard := config.stash.get(_LIVE_GUARD, None):
+        guard.report(terminalreporter)
+
+
+def pytest_sessionfinish(session, exitstatus):
+    guard = session.config.stash.get(_LIVE_GUARD, None)
+    if guard and guard.stopped and exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
 
 @pytest.fixture(autouse=True)
-def offline(request, monkeypatch):
-    if request.node.get_closest_marker("network") and os.getenv("JPBOOKS_RUN_NETWORK_TESTS") == "1":
+def network_access(request, monkeypatch):
+    if request.node.get_closest_marker("network"):
+        if os.getenv("JPBOOKS_RUN_NETWORK_TESTS") != "1":
+            pytest.skip("NOT_RUN: live network tests require explicit opt-in")
+        require_serial(request.config, [request.node])
+        if _LIVE_GUARD not in request.config.stash:
+            request.config.stash[_LIVE_GUARD] = NetworkGuard()
+        request.config.stash[_LIVE_GUARD].install(monkeypatch, request.node)
         return
 
     def forbidden(*args, **kwargs):

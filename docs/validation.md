@@ -37,6 +37,18 @@ Ubuntu の PyQt6 import が `libEGL.so.1` 不足で失敗した。workflow に�
 
 開発用依存関係を導入し、GUI テストでは Qt の offscreen モードを使用する。
 通常の非 network テストは HTTP を mock する。network テストは明示的な opt-in とし、CI では有効にしない。
+実通信を許可された場合は、対象ケースを選び、単一の pytest プロセスで直列実行する。
+最初の HTTP 429 を受けたケースは FAIL となる。同じサービスを必要とする未着手ケースは、
+停止元を示す `NOT_RUN` の理由付きで skip となる。NDL SRU と Summary は停止状態を共有する。
+NDL → MADB の連携には両方が必要で、MADB 単独のケースは NDL の停止後も実行できる。
+停止状態はセッション終了まで続く。終了時の `Live network evidence` に送信順、UTC 時刻、
+単調時計の開始間隔、応答状態、公開可能な Retry-After の値、停止元と未実施ケースを記録する。
+
+停止制御と選択後の並列実行の拒否は、HTTP を送信しないモック試験で確認した。
+実際の pytest-xdist ワーカーでの動作は未確認。非 network ケースだけを選択した場合はこの並列実行制限の対象外となる。
+導入前の実通信では NDL SRU の HTTP 200 と 429、および MADB 単独試験の成功を確認した。
+NDL の 429 の根本原因は UNKNOWN。停止制御の実 API での動作、Summary と NDL → MADB 連携の実通信は未確認。
+R9-C の実通信は別途許可・受け入れが必要で、実書誌を用いた GUI の選択・取得・検証用 CBZ への保存と再読み込みも未完了。
 
 ```powershell
 python -m pip install -e ".[dev]"
