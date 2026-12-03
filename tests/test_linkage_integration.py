@@ -1,7 +1,5 @@
 """Opt-in checks using only Phase 2A/Phase 1 recorded live identities."""
 
-import os
-
 import pytest
 
 from comictagger_jp_talker.linkage import (
@@ -16,10 +14,7 @@ from comictagger_jp_talker.provenance import FieldComparisonState
 from comictagger_jp_talker.sources.madb import MADBSource
 from comictagger_jp_talker.sources.ndl import NDLSource
 
-pytestmark = [
-    pytest.mark.network,
-    pytest.mark.skipif(os.getenv("JPBOOKS_RUN_NETWORK_TESTS") != "1", reason="opt-in linkage network tests"),
-]
+pytestmark = [pytest.mark.network("NDL", "MADB"), pytest.mark.usefixtures("network_access")]
 
 
 @pytest.fixture

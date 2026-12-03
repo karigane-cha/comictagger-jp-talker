@@ -1,16 +1,11 @@
 """Live MADB checks: opt in explicitly, production limiter remains enabled."""
 
-import os
-
 import pytest
 
 from comictagger_jp_talker.sources.madb import MADBSource
 from comictagger_jp_talker.sources.madb_queries import CLASS_NS, ID_NS, isbn_candidates
 
-pytestmark = [
-    pytest.mark.network,
-    pytest.mark.skipif(os.getenv("JPBOOKS_RUN_NETWORK_TESTS") != "1", reason="opt-in MADB network tests"),
-]
+pytestmark = [pytest.mark.network("MADB"), pytest.mark.usefixtures("network_access")]
 
 
 def test_live_isbn_and_book_series(tmp_path):
